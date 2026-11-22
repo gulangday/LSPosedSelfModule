@@ -44,6 +44,40 @@
 
 ---
 
+## 2026-11-23 · 净化规则拆分为独立页面
+
+### 目标
+用户希望净化功能页不再直接铺规则列表：点一个按钮进入规则页面，在那里查看被屏蔽的控件。
+
+### 改动
+| 文件 | 改了什么 |
+|---|---|
+| `ui/PurifyRulesScreen.kt` | 新建：规则列表页，卡片带控件小图、开关/长按删除、清空命中数、导出/导入 |
+| `ui/PurifyScreen.kt` | 删除内联规则列表与导入导出区，改为「净化规则（N 条）」入口卡片 |
+| `ui/ScreenHost.kt` | 新增 `openPurifyRules(pkg, name)` |
+| `MainActivity.kt` | 新增 `PAGE_PURIFY_RULES`；`renderPage`/`updateNav` 注册；`openPurifyRules` 实现；onResume 与导入回调兼容新页 |
+| `ui/PurifyRuleScreen.kt` | 返回按钮改为「‹ 规则」→ 规则列表；删除后也回规则列表 |
+
+### 关键设计
+- 规则数据仍从 `TargetFiles.peek(pkg).purifyRules` 读，落点不变（目标应用 `files/selfxposed_purify.conf` 等）。
+- 返回用 `navStack` 自动弹栈：净化 → 规则 → 详情。
+- 接口变化：`ScreenHost` 新增 `openPurifyRules`，唯一实现是 `MainActivity`。
+
+### 验证
+| 项 | 方式 | 结果 |
+|---|---|---|
+| 编译 | `gradlew assembleDebug -x compileDebugAidl`（容器内跳过 aidl） | ✅ |
+| 装机 | `adb install -r` | ⚠️ 未执行 |
+| 功能 | 功能 → 净化 → 规则（缩略图）→ 详情 → 返回 | ⚠️ 未验证 |
+
+### 遗留问题 / 风险
+- 规则页与详情页都是从 `TargetFiles` 缓存渲染，缓存失效后首帧显示「正在读取」，属预期。
+
+### 下一步建议
+- 真机验证返回链路以及规则开关/删除后的列表同步。
+
+---
+
 ## 2026-11-22 · 注入状态改为以当前作用域为准
 
 ### 目标

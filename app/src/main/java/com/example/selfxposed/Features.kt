@@ -29,6 +29,12 @@ object Features {
     /** 去广告调试：把目标应用的 DNS 请求域名写进日志，方便找广告域名 */
     const val AD_LOG = "adLog"
 
+    /** 自由复制：让目标应用里原本不能选中的文字可以长按选中复制。 */
+    const val COPY = "copy"
+
+    /** 滚轮滚动：鼠标滚轮竖向滚动时，把内容滚起来。 */
+    const val SCROLL = "scroll"
+
     private fun fileOf(context: Context) = File(context.filesDir, FILE)
 
     private const val CACHE_TTL_MS = 1_500L

@@ -22,7 +22,7 @@ class PurifyRuleScreen(
     private val ui get() = host.ui
 
     fun render(into: LinearLayout) {
-        into.addView(ui.backRow("‹  净化") { host.openPurify(pkg, name) })
+        into.addView(ui.backRow("‹  规则") { host.openPurifyRules(pkg, name) })
         into.addView(ui.sectionTitle("规则详情 · $name"))
         into.addView(ui.label(pkg, 12, Palette.muted, false).apply { setPadding(ui.dp(2), 0, 0, 0) })
 
@@ -33,14 +33,22 @@ class PurifyRuleScreen(
 
         val state = TargetFiles.peek(pkg)
         if (state == null) {
-            into.addView(ui.hint("正在读取规则…"))
-            TargetFiles.loadAsync(ui.activity, pkg, force = true) { host.refresh() }
+            if (TargetFiles.failedRecently(pkg)) {
+                into.addView(ui.hint("读取规则失败，请检查 Root / Shizuku 授权。"))
+                into.addView(ui.actionCard("重试", "重新读取规则") {
+                    TargetFiles.invalidate(pkg)
+                    host.refresh()
+                })
+            } else {
+                into.addView(ui.hint("正在读取规则…"))
+                TargetFiles.loadAsync(ui.activity, pkg, force = true) { host.refresh() }
+            }
             return
         }
         val rule = state.purifyRules.firstOrNull { it.id == ruleId }
         if (rule == null) {
             into.addView(ui.hint("这条规则已经不在了，可能刚被删除。"))
-            into.addView(ui.actionCard("返回净化页", "查看其它规则") { host.openPurify(pkg, name) })
+            into.addView(ui.actionCard("返回规则列表", "查看其它规则") { host.openPurifyRules(pkg, name) })
             return
         }
 
@@ -210,7 +218,7 @@ class PurifyRuleScreen(
                     TargetFiles.invalidate(pkg)
                     ui.activity.runOnUiThread {
                         host.toast(if (ok) "已删除规则" else "写入失败，检查 Root / Shizuku 授权")
-                        if (ok) host.openPurify(pkg, name) else host.refresh()
+                        if (ok) host.openPurifyRules(pkg, name) else host.refresh()
                     }
                 }.start()
             }

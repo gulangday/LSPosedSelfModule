@@ -124,6 +124,172 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
+    private val FRAME_BALL_TAG = "selfxposed_frame_ball"
+    private val VIEWPORT_OVERLAY_TAG = "selfxposed_viewport_overlay"
+
+    /**
+     * 滚轮滚动开启时多挂一个小球：点击后进入「框选阅读区」，
+     * 框出来的高度作为小说模式一屏的高度。
+     */
+    private fun installFrameBall(activity: Activity, pkg: String) {
+        try {
+            if (!RollerConfig.load(activity).ball) return
+            val decor = activity.window?.decorView as? android.view.ViewGroup ?: return
+            if (decor.findViewWithTag<android.view.View>(FRAME_BALL_TAG) != null) return
+            val density = activity.resources.displayMetrics.density
+            fun px(value: Int) = (value * density + 0.5f).toInt()
+            val ball = android.widget.TextView(activity).apply {
+                tag = FRAME_BALL_TAG
+                text = "框"
+                setTextColor(android.graphics.Color.WHITE)
+                textSize = 12f
+                gravity = android.view.Gravity.CENTER
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(android.graphics.Color.argb(200, 46, 125, 50))
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                }
+                elevation = px(4).toFloat()
+                isClickable = true
+                isFocusable = false
+                setOnClickListener { showViewportPicker(activity) }
+            }
+            val params = android.widget.FrameLayout.LayoutParams(px(40), px(40)).apply {
+                gravity = android.view.Gravity.TOP or android.view.Gravity.END
+                rightMargin = px(16)
+                topMargin = px(150)
+            }
+            decor.addView(ball, params)
+        } catch (t: Throwable) {
+            logFramework("自用模块: 框选球挂载失败：${describe(t)}")
+        }
+    }
+
+    /** 全屏遮罩 + 可拖动矩形：上下拖边改高度，拖内部整体移动。 */
+    private fun showViewportPicker(activity: Activity) {
+        try {
+            val decor = activity.window?.decorView as? android.view.ViewGroup ?: return
+            if (decor.findViewWithTag<android.view.View>(VIEWPORT_OVERLAY_TAG) != null) return
+            val density = activity.resources.displayMetrics.density
+            fun px(value: Int) = (value * density + 0.5f).toInt()
+            val width = decor.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
+            val height = decor.height.takeIf { it > 0 } ?: activity.resources.displayMetrics.heightPixels
+
+            val overlay = android.widget.FrameLayout(activity).apply {
+                tag = VIEWPORT_OVERLAY_TAG
+                setBackgroundColor(android.graphics.Color.argb(120, 0, 0, 0))
+                isClickable = true
+            }
+            val rect = android.view.View(activity).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(android.graphics.Color.argb(30, 255, 255, 255))
+                    setStroke(px(2), android.graphics.Color.parseColor("#6750A4"))
+                }
+            }
+
+            var left = (width * 0.06f).toInt()
+            var top = (height * 0.12f).toInt()
+            var right = (width * 0.94f).toInt()
+            var bottom = (height * 0.86f).toInt()
+            fun applyRect() {
+                rect.layoutParams = android.widget.FrameLayout.LayoutParams(
+                    (right - left).coerceAtLeast(px(40)),
+                    (bottom - top).coerceAtLeast(px(120))
+                ).apply {
+                    leftMargin = left
+                    topMargin = top
+                }
+            }
+            applyRect()
+            overlay.addView(rect)
+
+            val minHeight = px(200)
+            var mode = 1 // 1=整体拖动 2=拖上边 3=拖下边
+            var lastX = 0f
+            var lastY = 0f
+            rect.setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        lastX = event.rawX
+                        lastY = event.rawY
+                        mode = when {
+                            event.y < px(28) -> 2
+                            event.y > (bottom - top) - px(28) -> 3
+                            else -> 1
+                        }
+                        true
+                    }
+
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - lastX).toInt()
+                        val dy = (event.rawY - lastY).toInt()
+                        lastX = event.rawX
+                        lastY = event.rawY
+                        when (mode) {
+                            1 -> {
+                                left += dx; right += dx; top += dy; bottom += dy
+                            }
+                            2 -> top += dy
+                            3 -> bottom += dy
+                        }
+                        // 高度不低于 200dp，整体不越出屏幕
+                        if (bottom - top < minHeight) {
+                            if (mode == 2) top = bottom - minHeight else bottom = top + minHeight
+                        }
+                        if (left < 0) { right -= left; left = 0 }
+                        if (right > width) right = width
+                        if (top < 0) top = 0
+                        if (bottom > height) bottom = height
+                        applyRect()
+                        true
+                    }
+
+                    else -> true
+                }
+            }
+
+            // 底部按钮
+            val bar = android.widget.LinearLayout(activity).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER
+                setPadding(px(8), px(8), px(8), px(8))
+                setBackgroundColor(android.graphics.Color.argb(220, 32, 32, 32))
+            }
+            fun barButton(text: String, color: Int, onClick: () -> Unit) =
+                android.widget.TextView(activity).apply {
+                    this.text = text
+                    setTextColor(color)
+                    textSize = 14f
+                    gravity = android.view.Gravity.CENTER
+                    setPadding(px(18), px(10), px(18), px(10))
+                    isClickable = true
+                    setOnClickListener { onClick() }
+                }
+            bar.addView(barButton("取消", android.graphics.Color.WHITE) {
+                decor.removeView(overlay)
+            })
+            bar.addView(barButton("确定", android.graphics.Color.parseColor("#8CE99A")) {
+                val heightPx = bottom - top
+                val dpValue = (heightPx / density).toInt()
+                val config = RollerConfig.load(activity).copy(viewportDp = dpValue)
+                val ok = RollerConfig.writeLocal(activity, config)
+                android.widget.Toast.makeText(
+                    activity,
+                    if (ok) "阅读区已设为 ${dpValue}dp" else "保存失败",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+                decor.removeView(overlay)
+            })
+            overlay.addView(bar, android.widget.FrameLayout.LayoutParams(-2, -2).apply {
+                gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
+                bottomMargin = px(40)
+            })
+
+            decor.addView(overlay, android.widget.FrameLayout.LayoutParams(-1, -1))
+        } catch (t: Throwable) {
+            logFramework("自用模块: 框选遮罩失败：${describe(t)}")
+        }
+    }
+
     private fun createPickBall(context: android.content.Context, pkg: String): android.widget.TextView {
         val density = context.resources.displayMetrics.density
         fun dp(value: Int) = (value * density + 0.5f).toInt()
@@ -323,15 +489,171 @@ class MainHook : IXposedHookLoadPackage {
         // 翻译（方法一）：在文字从资源里被取出来的时候就换掉。
         // 这条不依赖界面用什么框架画，Compose 界面也能翻。
         installTranslateResourceHooks(pkg, lpparam.classLoader)
+        // 滚轮滚动：应用不处理鼠标滚轮事件时，替它把滚动转给可滚动控件
+        installScrollHooks(pkg)
     }
 
     /**
-     * 翻译（字符串资源层）。
+     * 滚轮滚动：应用本身不处理鼠标滚轮时，把 ACTION_SCROLL 转成内容滚动。
      *
-     * 为什么需要这一条：界面上显示的英文，大多来自软件的字符串资源
-     * （`Resources.getString` / `getText`）。在文字被取出来的那一瞬间换成中文，
-     * 界面用什么框架画的都无所谓——Compose 也只管拿结果去画。
+     * 先把滚动量交给界面里面积最大的可滚动容器；找不到容器就模拟一次手指滑动。
+     */
+    private fun installScrollHooks(pkg: String) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                android.app.Activity::class.java,
+                "dispatchGenericMotionEvent",
+                android.view.MotionEvent::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        try {
+                            if (param.result == true) return
+                            val activity = param.thisObject as? Activity ?: return
+                            val event = param.args[0] as? android.view.MotionEvent ?: return
+                            if (event.actionMasked != android.view.MotionEvent.ACTION_SCROLL) return
+                            if (!Features.isOn(activity, Features.SCROLL)) return
+                            val dy = event.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL)
+                            if (dy == 0f) return
+                            handleWheelScroll(activity, dy)
+                            param.result = true
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            )
+            logFramework("自用模块: $pkg 滚轮滚动 hook 已安装")
+        } catch (t: Throwable) {
+            logFramework("自用模块: $pkg 滚轮 hook 失败：${describe(t)}")
+        }
+    }
+
+    /** 滚轮一格：普通模式 = 屏高/stepDivisor；小说模式 = 一屏减一行（最后一行变成第一行）。 */
+    private fun handleWheelScroll(activity: Activity, dy: Float) {
+        val decor = activity.window?.decorView as? android.view.ViewGroup ?: return
+        val height = decor.height.coerceAtLeast(1)
+        val config = RollerConfig.load(activity)
+        val scrollDown = dy < 0
+        val target = findScrollable(decor)
+        val normalStep = (height / config.stepDivisor).coerceAtLeast(96)
+        val step = if (config.novel) {
+            val fallbackViewport = if (config.viewportDp > 0) {
+                (config.viewportDp * activity.resources.displayMetrics.density).toInt()
+            } else {
+                height
+            }
+            val viewport = target?.height?.takeIf { it > 0 } ?: fallbackViewport
+            val lineHeight = lineHeightOf(decor)
+            val offsetPx = (config.offsetDp * activity.resources.displayMetrics.density).toInt()
+            // 微调直接换算成像素：每 1dp 就多/少滚 1dp。
+            // 允许范围：最少留一行（滚太少）到最多不超出默认（滚太多）。
+            val minOffset = -lineHeight
+            val maxOffset = (viewport - lineHeight * 2).coerceAtLeast(minOffset)
+            val clamped = offsetPx.coerceIn(minOffset, maxOffset)
+            (viewport - lineHeight - clamped).coerceIn(lineHeight, viewport)
+        } else {
+            normalStep
+        }
+        if (target != null) {
+            target.scrollBy(0, if (scrollDown) step else -step)
+            return
+        }
+        swipe(decor, scrollDown, config.fling, step)
+    }
+
+    /** 估算正文一行的高度：取可见面积最大的文字控件，取不到就用 48px。 */
+    private fun lineHeightOf(root: android.view.View): Int {
+        var best: android.widget.TextView? = null
+        var bestArea = 0L
+        walkViews(root, 0) { view ->
+            if (isOwnView(view)) return@walkViews
+            if (!view.isShown) return@walkViews
+            val text = view as? android.widget.TextView ?: return@walkViews
+            if (text is android.widget.EditText) return@walkViews
+            val area = text.width.toLong() * text.height.toLong()
+            if (area > bestArea) {
+                bestArea = area
+                best = text
+            }
+        }
+        val height = try {
+            best?.lineHeight ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+        return if (height > 0) height else 48
+    }
+
+    /** 找可见面积最大、能竖向滚动的控件。 */
+    private fun findScrollable(root: android.view.View): android.view.View? {
+        var best: android.view.View? = null
+        var bestArea = 0L
+        walkViews(root, 0) { view ->
+            if (isOwnView(view)) return@walkViews
+            if (!view.isShown) return@walkViews
+            if (!view.canScrollVertically(1) && !view.canScrollVertically(-1)) return@walkViews
+            val area = view.width.toLong() * view.height.toLong()
+            if (area > bestArea) {
+                bestArea = area
+                best = view
+            }
+        }
+        return best
+    }
+
+    /**
+     * 模拟一次竖向滑动：向下滚 = 手指从下往上滑。
      *
+     * 距离取 1/4 屏、时长 500ms，并在抬手前在同一点多停几帧，
+     * 让速度归零，避免触发目标应用的惯性滑动。
+     */
+    private fun swipe(decor: android.view.View, scrollDown: Boolean, fling: Boolean, distancePx: Int) {
+        val w = decor.width
+        val h = decor.height
+        if (w <= 0 || h <= 0) return
+        val x = w / 2f
+        val distance = distancePx.coerceAtLeast(60)
+        val fromY = if (scrollDown) h * 0.62f else h * 0.38f
+        val toY = if (scrollDown) fromY - distance else fromY + distance
+        val downTime = android.os.SystemClock.uptimeMillis()
+        val duration = 500L
+        val steps = 24
+        try {
+            var event = android.view.MotionEvent.obtain(
+                downTime, downTime, android.view.MotionEvent.ACTION_DOWN, x, fromY, 0
+            )
+            decor.dispatchTouchEvent(event)
+            event.recycle()
+            for (i in 1..steps) {
+                val at = downTime + i * duration / steps
+                val y = fromY + (toY - fromY) * i / steps
+                event = android.view.MotionEvent.obtain(
+                    downTime, at, android.view.MotionEvent.ACTION_MOVE, x, y, 0
+                )
+                decor.dispatchTouchEvent(event)
+                event.recycle()
+            }
+            // 停在终点几帧，让 VelocityTracker 算出的速度归零，不会惯性滑动
+            var at = downTime + duration
+            if (!fling) {
+                for (j in 1..3) {
+                    at += 60L
+                    event = android.view.MotionEvent.obtain(
+                        downTime, at, android.view.MotionEvent.ACTION_MOVE, x, toY, 0
+                    )
+                    decor.dispatchTouchEvent(event)
+                    event.recycle()
+                }
+            }
+            event = android.view.MotionEvent.obtain(
+                downTime, at + 16L, android.view.MotionEvent.ACTION_UP, x, toY, 0
+            )
+            decor.dispatchTouchEvent(event)
+            event.recycle()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
      * 同时做诊断：统计这个应用取了多少次字符串、前几条长什么样。
      * 如果一次都没取过，说明它把文字写死在代码里，这条也救不了。
      */
@@ -2555,6 +2877,201 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * 自由复制：把界面里的文字控件设为可长按选中。
+     *
+     * 只处理 TextView，不碰本模块自己的视图；列表滚动/新页面加载靠布局监听补上，
+     * 加 400ms 节流避免每帧遍历。
+     */
+    private fun installFreeCopyHooks(activity: Activity) {
+        synchronized(copyInstalledLock) {
+            if (!copyInstalled.add(activity)) return
+        }
+        val decor = activity.window?.decorView as? android.view.ViewGroup ?: return
+        try {
+            // 只记一条：开关状态 + 首次扫描的控件统计，用来判断「没生效」是开关还是找不到文字
+            logFramework(
+                "自用模块: 自由复制开启（${activity.javaClass.simpleName}）：" +
+                    "copy=${Features.isOn(activity, Features.COPY)}，${makeTextSelectable(decor)}"
+            )
+        } catch (_: Throwable) {
+        }
+        try {
+            val observer = decor.viewTreeObserver
+            val listener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                private var lastAt = 0L
+                override fun onGlobalLayout() {
+                    if (!isAlive(activity)) {
+                        try {
+                            if (observer.isAlive) observer.removeOnGlobalLayoutListener(this)
+                        } catch (_: Throwable) {
+                        }
+                        synchronized(copyInstalledLock) { copyInstalled.remove(activity) }
+                        return
+                    }
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastAt < COPY_SWEEP_THROTTLE) return
+                    lastAt = now
+                    try {
+                        makeTextSelectable(decor)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            observer.addOnGlobalLayoutListener(listener)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 遍历界面，把非本模块的静态 TextView 设为可长按选中；返回统计信息供日志用。 */
+    private fun makeTextSelectable(root: android.view.View): String {
+        var total = 0
+        var done = 0
+        var skipClickable = 0
+        var holdCopy = 0
+        var links = 0
+        val samples = ArrayList<String>()
+        fun noteSample(text: android.widget.TextView) {
+            val snippet = text.text?.toString()?.trim()?.replace('\n', ' ')?.take(12) ?: ""
+            if (snippet.isNotEmpty() && samples.size < 8) samples.add(snippet)
+        }
+        walkViews(root, 0) { view ->
+            if (isOwnView(view)) return@walkViews
+            val text = view as? android.widget.TextView ?: return@walkViews
+            if (text is android.widget.EditText) return@walkViews
+            total++
+            if (text.isTextSelectable) return@walkViews
+            // 链接文字不能设可选：setTextIsSelectable 会把 LinkMovementMethod 换掉，短按就不跳转了。
+            if (isLinkText(text)) {
+                installHoldCopy(text)
+                noteSample(text)
+                links++
+                return@walkViews
+            }
+            // 自身可点击（按钮、链接、整块自绘卡片）不碰，否则会抢掉它自己的动作。
+            if (text.isClickable) {
+                skipClickable++
+                return@walkViews
+            }
+            // 外层可点击的文字（整行条目里的正文）：设成可选会把触摸吃掉，而各应用的点击
+            // 实现不统一（不一定走 OnClickListener，performClick 转发不可靠），
+            // 所以保持原样，改用「按住 1.5 秒弹复制菜单」。
+            if (nearestClickableAncestor(text) != null) {
+                installHoldCopy(text)
+                noteSample(text)
+                holdCopy++
+                return@walkViews
+            }
+            try {
+                text.setTextIsSelectable(true)
+                // 应用自己的长按菜单会盖掉文字选中，让位给系统选择
+                if (text.hasOnLongClickListeners()) text.setOnLongClickListener(null)
+                noteSample(text)
+                done++
+            } catch (_: Throwable) {
+            }
+        }
+        return "TextView=$total 已处理=$done 跳过(可点击)=$skipClickable " +
+            "可点容器(长按复制)=$holdCopy 链接文字=$links 样本=${samples.joinToString("|")}"
+    }
+
+    /** 带链接的文字：靠 movementMethod 或 ClickableSpan 判断，这类不能改成可选。 */
+    private fun isLinkText(text: android.widget.TextView): Boolean = try {
+        if (text.movementMethod is android.text.method.LinkMovementMethod) {
+            true
+        } else {
+            val sp = text.text
+            sp is android.text.Spanned &&
+                sp.getSpans(0, sp.length, android.text.style.ClickableSpan::class.java).isNotEmpty()
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * 不能改成可选的文字（链接、外层可点击）的长按复制：短按照原样交给目标应用，
+     * 按住满 1.5 秒才弹菜单。
+     *
+     * 触摸监听只观察不消费（返回 false），否则点击会一起失效。
+     */
+    private fun installHoldCopy(text: android.widget.TextView) {
+        synchronized(copyInstalledLock) {
+            if (!linkHoldInstalled.add(text)) return
+        }
+        var pending: Runnable? = null
+        var downX = 0f
+        var downY = 0f
+        text.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    val task = Runnable {
+                        pending = null
+                        showLinkCopyMenu(view as? android.widget.TextView)
+                    }
+                    pending = task
+                    view.postDelayed(task, COPY_LINK_HOLD_MS)
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val slop = android.view.ViewConfiguration.get(view.context).scaledTouchSlop
+                    if (kotlin.math.abs(event.rawX - downX) > slop || kotlin.math.abs(event.rawY - downY) > slop) {
+                        pending?.let { view.removeCallbacks(it) }
+                        pending = null
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    pending?.let { view.removeCallbacks(it) }
+                    pending = null
+                }
+            }
+            false
+        }
+    }
+
+    /** 按住到时长后弹的菜单：复制整段文字。 */
+    private fun showLinkCopyMenu(text: android.widget.TextView?) {
+        if (text == null) return
+        val context = text.context
+        if (context is Activity && !isAlive(context)) return
+        val content = try {
+            text.text?.toString()?.trim()
+        } catch (_: Throwable) {
+            null
+        }
+        if (content.isNullOrEmpty()) return
+        try {
+            android.app.AlertDialog.Builder(context)
+                .setTitle("复制文字")
+                .setMessage(if (content.length > 200) content.take(200) + "…" else content)
+                .setPositiveButton("复制这段文字") { _, _ ->
+                    try {
+                        val manager = context
+                            .getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        manager.setPrimaryClip(android.content.ClipData.newPlainText("复制文字", content))
+                        android.widget.Toast.makeText(context, "已复制", android.widget.Toast.LENGTH_SHORT).show()
+                    } catch (_: Throwable) {
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 最近的可点击祖先：正文所在的整行容器，短按要还给它。 */
+    private fun nearestClickableAncestor(view: android.view.View): android.view.View? {
+        var parent = view.parent
+        var depth = 0
+        while (parent is android.view.View && depth < 40) {
+            if (parent.isClickable) return parent
+            parent = parent.parent
+            depth++
+        }
+        return null
+    }
+
     private fun onActivityResumed(activity: Activity, pkg: String) {
         val resolver = activity.contentResolver
 
@@ -2591,6 +3108,20 @@ class MainHook : IXposedHookLoadPackage {
             installTranslateHooks(activity, pkg)
         } catch (t: Throwable) {
             logFramework("自用模块: 翻译失败：${describe(t)}")
+        }
+
+        // 自由复制：把原本不能选中的文字变成可长按选中
+        try {
+            if (Features.isOn(activity, Features.COPY)) installFreeCopyHooks(activity)
+        } catch (t: Throwable) {
+            logFramework("自用模块: 自由复制失败：${describe(t)}")
+        }
+
+        // 滚轮滚动：额外挂一个小球，点它框选阅读区
+        try {
+            if (Features.isOn(activity, Features.SCROLL)) installFrameBall(activity, pkg)
+        } catch (t: Throwable) {
+            logFramework("自用模块: 框选球失败：${describe(t)}")
         }
 
         // 1. 记录一次运行时握手，供模块首页显示“已连接”。
@@ -3637,6 +4168,18 @@ class MainHook : IXposedHookLoadPackage {
         private val translateInstalled: MutableSet<Activity> =
             java.util.Collections.newSetFromMap(java.util.WeakHashMap<Activity, Boolean>())
         private val translateInstalledLock = Any()
+
+        /** 自由复制：已经挂过布局监听的界面（弱引用）。 */
+        private val copyInstalled: MutableSet<Activity> =
+            java.util.Collections.newSetFromMap(java.util.WeakHashMap<Activity, Boolean>())
+        private val copyInstalledLock = Any()
+        private const val COPY_SWEEP_THROTTLE = 400L
+
+        /** 自由复制：已经挂过长按计时的链接文字（弱引用）。 */
+        private val linkHoldInstalled: MutableSet<android.widget.TextView> =
+            java.util.Collections.newSetFromMap(java.util.WeakHashMap<android.widget.TextView, Boolean>())
+        /** 链接文字的按住时长：短按照常跳转，到这个时长才弹复制菜单。 */
+        private const val COPY_LINK_HOLD_MS = 1_500L
 
         /** 词库缓存（3 秒），避免每次界面变化都读盘。 */
         @Volatile

@@ -33,7 +33,10 @@ import com.example.selfxposed.ui.KeywordScreen
 import com.example.selfxposed.ui.VersionSpoofScreen
 import com.example.selfxposed.ui.AdBlockScreen
 import com.example.selfxposed.ui.PurifyRuleScreen
+import com.example.selfxposed.ui.PurifyRulesScreen
 import com.example.selfxposed.ui.PurifyScreen
+import com.example.selfxposed.ui.ToolsScreen
+import com.example.selfxposed.ui.ToolTargetsScreen
 import com.example.selfxposed.ui.TranslateScreen
 
 /**
@@ -49,6 +52,7 @@ class MainActivity : Activity(), ScreenHost {
     private lateinit var scroll: ScrollView
     private lateinit var navHome: TextView
     private lateinit var navFeatures: TextView
+    private lateinit var navTools: TextView
     private lateinit var navSettings: TextView
 
     private var currentPage = PAGE_HOME
@@ -69,6 +73,11 @@ class MainActivity : Activity(), ScreenHost {
     private var selectedName = ""
     /** 正在查看的净化规则 ID（规则详情页用）。 */
     private var selectedRuleId = ""
+
+    /** 当前打开的小工具参数（由小工具页传入）。 */
+    private var toolFeature = ""
+    private var toolTitle = ""
+    private var toolHint = ""
     private var logsPackage = ""
     private var logsName = ""
     private var logsBackPage = PAGE_SETTINGS
@@ -242,8 +251,10 @@ class MainActivity : Activity(), ScreenHost {
         if (::content.isInitialized && currentPage == PAGE_PERMISSIONS) {
             renderPage(PAGE_PERMISSIONS, animate = false)
         }
-        // 净化页：从目标应用点选完返回时，丢掉缓存并重渲染，保留当前滚动位置
-        if (::content.isInitialized && currentPage == PAGE_PURIFY && selectedPackage.isNotBlank()) {
+        // 净化页 / 规则页：从目标应用点选完返回时，丢掉缓存并重渲染，保留当前滚动位置
+        if (::content.isInitialized && selectedPackage.isNotBlank() &&
+            (currentPage == PAGE_PURIFY || currentPage == PAGE_PURIFY_RULES)
+        ) {
             TargetFiles.invalidate(selectedPackage)
             refresh()
         }
@@ -395,6 +406,7 @@ class MainActivity : Activity(), ScreenHost {
 
         navHome = navItem("主页")
         navFeatures = navItem("功能")
+        navTools = navItem("小工具")
         navSettings = navItem("设置")
 
         if (isLandscape) {
@@ -408,7 +420,7 @@ class MainActivity : Activity(), ScreenHost {
                 gravity = Gravity.CENTER
                 setPadding(0, 0, 0, ui.dp(16))
             })
-            listOf(navHome, navFeatures, navSettings).forEachIndexed { index, item ->
+            listOf(navHome, navFeatures, navTools, navSettings).forEachIndexed { index, item ->
                 item.gravity = Gravity.CENTER
                 side.addView(item, LinearLayout.LayoutParams(-1, ui.dp(52)).apply {
                     if (index > 0) topMargin = ui.dp(10)
@@ -436,6 +448,7 @@ class MainActivity : Activity(), ScreenHost {
             }
             nav.addView(navHome, LinearLayout.LayoutParams(0, ui.dp(44), 1f))
             nav.addView(navFeatures, LinearLayout.LayoutParams(0, ui.dp(44), 1f))
+            nav.addView(navTools, LinearLayout.LayoutParams(0, ui.dp(44), 1f))
             nav.addView(navSettings, LinearLayout.LayoutParams(0, ui.dp(44), 1f))
             navWrap.addView(nav, LinearLayout.LayoutParams(-1, -2))
             root.addView(navWrap, LinearLayout.LayoutParams(maxWidth, -2))
@@ -448,6 +461,9 @@ class MainActivity : Activity(), ScreenHost {
         }
         navFeatures.setOnClickListener {
             if (currentPage != PAGE_FEATURES) renderPage(PAGE_FEATURES, animate = true)
+        }
+        navTools.setOnClickListener {
+            if (currentPage !in TOOL_PAGES) renderPage(PAGE_TOOLS, animate = true)
         }
         navSettings.setOnClickListener {
             if (currentPage != PAGE_SETTINGS) renderPage(PAGE_SETTINGS, animate = true)
@@ -462,12 +478,13 @@ class MainActivity : Activity(), ScreenHost {
     private fun updateNav(page: String, animate: Boolean) {
         val group = when (page) {
             PAGE_FEATURES, PAGE_UPDATE_BLOCK, PAGE_DIALOG_RULES, PAGE_HINT_STYLE, PAGE_KEYWORDS,
-            PAGE_VERSION_SPOOF, PAGE_AD_BLOCK, PAGE_PURIFY, PAGE_PURIFY_RULE, PAGE_TRANSLATE -> 1
-            PAGE_SETTINGS, PAGE_PERMISSIONS, PAGE_ABOUT, PAGE_LOGS -> 2
+            PAGE_VERSION_SPOOF, PAGE_AD_BLOCK, PAGE_PURIFY, PAGE_PURIFY_RULES, PAGE_PURIFY_RULE, PAGE_TRANSLATE -> 1
+            PAGE_SETTINGS, PAGE_PERMISSIONS, PAGE_ABOUT, PAGE_LOGS -> 3
+            PAGE_TOOLS, PAGE_TOOL_TARGETS -> 2
             else -> 0
         }
 
-        listOf(navHome, navFeatures, navSettings).forEachIndexed { index, item ->
+        listOf(navHome, navFeatures, navTools, navSettings).forEachIndexed { index, item ->
             val isSelected = index == group
             item.animate().cancel()
             item.setTextColor(if (isSelected) Color.WHITE else Palette.muted)
@@ -522,6 +539,7 @@ class MainActivity : Activity(), ScreenHost {
             PAGE_VERSION_SPOOF -> VersionSpoofScreen(this, selectedPackage, selectedName).render(content)
             PAGE_AD_BLOCK -> AdBlockScreen(this, selectedPackage, selectedName).render(content)
             PAGE_PURIFY -> PurifyScreen(this, selectedPackage, selectedName).render(content)
+            PAGE_PURIFY_RULES -> PurifyRulesScreen(this, selectedPackage, selectedName).render(content)
             PAGE_PURIFY_RULE -> PurifyRuleScreen(
                 this, selectedPackage, selectedName, selectedRuleId
             ).render(content)
@@ -532,6 +550,8 @@ class MainActivity : Activity(), ScreenHost {
             PAGE_LOGS -> LogsScreen(this, logsPackage, logsName, logsFeature).render(content)
             PAGE_HELP -> HelpScreen(this).render(content)
             PAGE_PICKER -> PickerScreen(this).render(content)
+            PAGE_TOOLS -> ToolsScreen(this).render(content)
+            PAGE_TOOL_TARGETS -> ToolTargetsScreen(this, toolFeature, toolTitle, toolHint).render(content)
         }
         // 恢复该页面上次的滚动位置（新页面从顶部开始）
         val target = pageScrollY[page] ?: 0
@@ -591,6 +611,22 @@ class MainActivity : Activity(), ScreenHost {
         selectedPackage = pkg
         selectedName = name
         renderPage(PAGE_PURIFY, animate = true)
+    }
+
+    override fun openPurifyRules(pkg: String, name: String) {
+        selectedPackage = pkg
+        selectedName = name
+        renderPage(PAGE_PURIFY_RULES, animate = true)
+    }
+
+    override fun openTools() = renderPage(PAGE_TOOLS, animate = true)
+
+    override fun openToolTargets(feature: String, title: String, hint: String) {
+        toolFeature = feature
+        toolTitle = title
+        toolHint = hint
+        ToolTargetsScreen.resetPicked()
+        renderPage(PAGE_TOOL_TARGETS, animate = true)
     }
 
     override fun openPurifyRule(pkg: String, name: String, ruleId: String) {
@@ -766,7 +802,7 @@ class MainActivity : Activity(), ScreenHost {
                             if (ok) "已导入 $added 条规则，重启目标应用生效"
                             else "导入失败，检查 Root / Shizuku 授权"
                         )
-                        if (ok && currentPage == PAGE_PURIFY) refresh()
+                        if (ok && (currentPage == PAGE_PURIFY || currentPage == PAGE_PURIFY_RULES)) refresh()
                     }
                 }.start()
             }
@@ -950,6 +986,9 @@ class MainActivity : Activity(), ScreenHost {
         private const val PAGE_VERSION_SPOOF = "version_spoof"
         private const val PAGE_AD_BLOCK = "ad_block"
         private const val PAGE_PURIFY = "purify"
+        private const val PAGE_TOOLS = "tools"
+        private const val PAGE_TOOL_TARGETS = "tool_targets"
+        private const val PAGE_PURIFY_RULES = "purify_rules"
         private const val PAGE_PURIFY_RULE = "purify_rule"
         private const val PAGE_TRANSLATE = "translate"
         private const val PAGE_SETTINGS = "settings"
@@ -959,6 +998,7 @@ class MainActivity : Activity(), ScreenHost {
         private const val PAGE_HELP = "help"
         private const val PAGE_PICKER = "picker"
         private val HOME_PAGES = setOf(PAGE_HOME, PAGE_LOGS, PAGE_HELP, PAGE_PICKER)
+        private val TOOL_PAGES = setOf(PAGE_TOOLS, PAGE_TOOL_TARGETS)
 
         private const val EXTRA_KEEP_ALIVE = "keep_alive"
         private const val EXTRA_PAGE = "page"
