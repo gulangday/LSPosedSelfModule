@@ -2878,10 +2878,10 @@ class MainHook : IXposedHookLoadPackage {
     }
 
     /**
-     * 自由复制：把界面里的文字控件设为可长按选中。
+     * 自由复制：右边缘的悬浮球作为开关。
      *
-     * 只处理 TextView，不碰本模块自己的视图；列表滚动/新页面加载靠布局监听补上，
-     * 加 400ms 节流避免每帧遍历。
+     * 点一下把界面文字设成可长按选中（系统选择），再点一下全部还原；
+     * 模式开着时，滚动 / 新加载的文字由布局监听补上，400ms 节流。
      */
     private fun installFreeCopyHooks(activity: Activity) {
         synchronized(copyInstalledLock) {
@@ -2889,12 +2889,13 @@ class MainHook : IXposedHookLoadPackage {
         }
         val decor = activity.window?.decorView as? android.view.ViewGroup ?: return
         try {
-            // 只记一条：开关状态 + 首次扫描的控件统计，用来判断「没生效」是开关还是找不到文字
-            logFramework(
-                "自用模块: 自由复制开启（${activity.javaClass.simpleName}）：" +
-                    "copy=${Features.isOn(activity, Features.COPY)}，${makeTextSelectable(decor)}"
-            )
-        } catch (_: Throwable) {
+            val ball = createCopyBall(activity)
+            copyBalls[activity] = ball
+            copyModes[activity] = false
+            decor.addView(ball, copyBallParams(activity))
+            logFramework("自用模块: 自由复制球已添加（${activity.javaClass.simpleName}）")
+        } catch (t: Throwable) {
+            logFramework("自用模块: 自由复制球添加失败：${describe(t)}")
         }
         try {
             val observer = decor.viewTreeObserver
@@ -2909,11 +2910,12 @@ class MainHook : IXposedHookLoadPackage {
                         synchronized(copyInstalledLock) { copyInstalled.remove(activity) }
                         return
                     }
+                    if (copyModes[activity] != true) return
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - lastAt < COPY_SWEEP_THROTTLE) return
                     lastAt = now
                     try {
-                        makeTextSelectable(decor)
+                        applyCopyMode(activity)
                     } catch (_: Throwable) {
                     }
                 }
@@ -2923,59 +2925,210 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    /** 遍历界面，把非本模块的静态 TextView 设为可长按选中；返回统计信息供日志用。 */
-    private fun makeTextSelectable(root: android.view.View): String {
-        var total = 0
-        var done = 0
-        var skipClickable = 0
-        var holdCopy = 0
-        var links = 0
-        val samples = ArrayList<String>()
-        fun noteSample(text: android.widget.TextView) {
-            val snippet = text.text?.toString()?.trim()?.replace('\n', ' ')?.take(12) ?: ""
-            if (snippet.isNotEmpty() && samples.size < 8) samples.add(snippet)
+    /** 复制球：默认半收在屏幕右侧，点一下切换复制模式，拖动松手吸附到最近的边。 */
+    private fun createCopyBall(activity: Activity): android.widget.TextView {
+        val density = activity.resources.displayMetrics.density
+        fun dp(value: Int) = (value * density + 0.5f).toInt()
+        val ball = android.widget.TextView(activity).apply {
+            text = COPY_BALL_IDLE_TEXT
+            tag = COPY_BALL_TAG
+            setTextColor(android.graphics.Color.WHITE)
+            textSize = 17f
+            gravity = android.view.Gravity.CENTER
+            alpha = COPY_BALL_IDLE_ALPHA
+            background = copyBallBackground(COPY_BALL_IDLE_COLOR, dp(22))
         }
-        walkViews(root, 0) { view ->
+        var downX = 0f
+        var downY = 0f
+        var dragging = false
+        ball.setOnTouchListener { view, event ->
+            val params = view.layoutParams as? android.widget.FrameLayout.LayoutParams
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    dragging = false
+                    true
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (params != null) {
+                        if (!dragging &&
+                            (kotlin.math.abs(event.rawX - downX) > dp(6) ||
+                                kotlin.math.abs(event.rawY - downY) > dp(6))
+                        ) {
+                            dragging = true
+                        }
+                        if (dragging) {
+                            params.leftMargin = (params.leftMargin + (event.rawX - downX)).toInt()
+                            params.topMargin = (params.topMargin + (event.rawY - downY)).toInt()
+                            downX = event.rawX
+                            downY = event.rawY
+                            view.layoutParams = params
+                        }
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        snapCopyBall(view, params, copyModes[activity] == true)
+                    } else {
+                        toggleCopyMode(activity)
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) snapCopyBall(view, params, copyModes[activity] == true)
+                    true
+                }
+                else -> true
+            }
+        }
+        return ball
+    }
+
+    /** 复制球的初始位置：贴右侧边缘、露出一半，纵向放在屏幕中部偏上。 */
+    private fun copyBallParams(context: android.content.Context): android.widget.FrameLayout.LayoutParams {
+        val metrics = context.resources.displayMetrics
+        val size = (44 * metrics.density).toInt()
+        return android.widget.FrameLayout.LayoutParams(size, size).apply {
+            gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            topMargin = (metrics.heightPixels * 0.42f).toInt()
+            leftMargin = metrics.widthPixels - size / 2
+        }
+    }
+
+    /** 拖动结束后吸附到最近的左右边缘：开启时全露，关闭时只露一半。 */
+    private fun snapCopyBall(ball: android.view.View, params: android.widget.FrameLayout.LayoutParams?, on: Boolean) {
+        if (params == null) return
+        val parent = ball.parent as? android.view.View ?: return
+        val size = params.width
+        val width = parent.width
+        val height = parent.height
+        if (width <= 0 || height <= 0) return
+        params.topMargin = params.topMargin.coerceIn(0, (height - size).coerceAtLeast(0))
+        val onLeft = params.leftMargin + size / 2 < width / 2
+        params.leftMargin = edgeMargin(onLeft, width, size, on)
+        ball.layoutParams = params
+    }
+
+    /** 贴边位置：开启时整个球在屏内，关闭时只露一半在屏内。 */
+    private fun edgeMargin(onLeft: Boolean, width: Int, size: Int, on: Boolean): Int = when {
+        on -> if (onLeft) 0 else width - size
+        else -> if (onLeft) -size / 2 else width - size / 2
+    }
+
+    /** 复制球外观：关闭时半透明，开启时整球高亮（图标不变）。 */
+    private fun paintCopyBall(ball: android.widget.TextView, on: Boolean) {
+        try {
+            val radius = (22 * ball.resources.displayMetrics.density).toInt()
+            ball.alpha = if (on) 1f else COPY_BALL_IDLE_ALPHA
+            ball.background = copyBallBackground(if (on) COPY_BALL_ON_COLOR else COPY_BALL_IDLE_COLOR, radius)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun copyBallBackground(color: Int, radiusPx: Int): android.graphics.drawable.Drawable =
+        android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(color)
+            setSize(radiusPx * 2, radiusPx * 2)
+        }
+
+    /** 点球切换：开启时把文字设成可选，关闭时全部还原。 */
+    private fun toggleCopyMode(activity: Activity) {
+        val on = copyModes[activity] != true
+        copyModes[activity] = on
+        if (on) {
+            applyCopyMode(activity)
+        } else {
+            restoreCopyTexts()
+        }
+        copyBalls[activity]?.let { ball ->
+            paintCopyBall(ball, on)
+            val params = ball.layoutParams as? android.widget.FrameLayout.LayoutParams
+            val parent = ball.parent as? android.view.View
+            if (params != null && parent != null && parent.width > 0) {
+                val onLeft = params.leftMargin + params.width / 2 < parent.width / 2
+                params.leftMargin = edgeMargin(onLeft, parent.width, params.width, on)
+                ball.layoutParams = params
+            }
+        }
+        logFramework("自用模块: 自由复制${if (on) "已开启" else "已关闭"}（${activity.javaClass.simpleName}）")
+    }
+
+    /**
+     * 复制模式：把界面上能复制的文字设成可选，并记下原始状态供关闭时还原。
+     *
+     * 输入框、自身就是按钮的控件不碰；链接文字也处理（关闭时恢复 movementMethod）。
+     */
+    private fun applyCopyMode(activity: Activity) {
+        val decor = activity.window?.decorView ?: return
+        var changed = 0
+        walkViews(decor, 0) { view ->
             if (isOwnView(view)) return@walkViews
             val text = view as? android.widget.TextView ?: return@walkViews
             if (text is android.widget.EditText) return@walkViews
-            total++
             if (text.isTextSelectable) return@walkViews
-            // 链接文字不能设可选：setTextIsSelectable 会把 LinkMovementMethod 换掉，短按就不跳转了。
-            if (isLinkText(text)) {
-                installHoldCopy(text)
-                noteSample(text)
-                links++
-                return@walkViews
-            }
-            // 自身可点击（按钮、链接、整块自绘卡片）不碰，否则会抢掉它自己的动作。
-            if (text.isClickable) {
-                skipClickable++
-                return@walkViews
-            }
-            // 外层可点击的文字（整行条目里的正文）：设成可选会把触摸吃掉，而各应用的点击
-            // 实现不统一（不一定走 OnClickListener，performClick 转发不可靠），
-            // 所以保持原样，改用「按住 1.5 秒弹复制菜单」。
-            if (nearestClickableAncestor(text) != null) {
-                installHoldCopy(text)
-                noteSample(text)
-                holdCopy++
-                return@walkViews
-            }
+            // 自身可点击的控件（按钮、链接卡片）不碰，避免抢掉它的动作；
+            // 链接文字例外：复制模式下它就是拿来复制的。
+            if (text.isClickable && !isLinkText(text)) return@walkViews
             try {
+                synchronized(copyOriginalsLock) {
+                    if (!copyOriginals.containsKey(text)) {
+                        copyOriginals[text] = CopyOriginal(text.movementMethod, longClickListenerOf(text))
+                    }
+                }
                 text.setTextIsSelectable(true)
                 // 应用自己的长按菜单会盖掉文字选中，让位给系统选择
                 if (text.hasOnLongClickListeners()) text.setOnLongClickListener(null)
-                noteSample(text)
-                done++
+                changed++
             } catch (_: Throwable) {
             }
         }
-        return "TextView=$total 已处理=$done 跳过(可点击)=$skipClickable " +
-            "可点容器(长按复制)=$holdCopy 链接文字=$links 样本=${samples.joinToString("|")}"
+        if (changed > 0) {
+            logFramework("自用模块: 可复制文字 +$changed（${activity.javaClass.simpleName}）")
+        }
     }
 
-    /** 带链接的文字：靠 movementMethod 或 ClickableSpan 判断，这类不能改成可选。 */
+    /** 关闭复制模式：把改过的文字按原状态还原（可选状态、长按、链接跳转）。 */
+    private fun restoreCopyTexts() {
+        val pending = synchronized(copyOriginalsLock) {
+            val snapshot = copyOriginals.entries.map { it.key to it.value }
+            copyOriginals.clear()
+            snapshot
+        }
+        pending.forEach { (text, original) ->
+            try {
+                text.setTextIsSelectable(false)
+                text.movementMethod = original.movement
+                if (original.longClick != null) text.setOnLongClickListener(original.longClick)
+            } catch (_: Throwable) {
+            }
+        }
+        if (pending.isNotEmpty()) {
+            logFramework("自用模块: 可复制文字已还原 ${pending.size} 个")
+        }
+    }
+
+    /** 读取控件原本的长按监听（没有就返回 null），关闭复制模式时恢复。 */
+    private fun longClickListenerOf(view: android.view.View): android.view.View.OnLongClickListener? = try {
+        val info = XposedHelpers.getObjectField(view, "mListenerInfo")
+        if (info == null) {
+            null
+        } else {
+            XposedHelpers.getObjectField(info, "mOnLongClickListener") as? android.view.View.OnLongClickListener
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** 被改过可选状态的文字及其原始信息。 */
+    private class CopyOriginal(
+        val movement: android.text.method.MovementMethod?,
+        val longClick: android.view.View.OnLongClickListener?
+    )
+
+    /** 带链接的文字：靠 movementMethod 或 ClickableSpan 判断。 */
     private fun isLinkText(text: android.widget.TextView): Boolean = try {
         if (text.movementMethod is android.text.method.LinkMovementMethod) {
             true
@@ -2986,90 +3139,6 @@ class MainHook : IXposedHookLoadPackage {
         }
     } catch (_: Throwable) {
         false
-    }
-
-    /**
-     * 不能改成可选的文字（链接、外层可点击）的长按复制：短按照原样交给目标应用，
-     * 按住满 1.5 秒才弹菜单。
-     *
-     * 触摸监听只观察不消费（返回 false），否则点击会一起失效。
-     */
-    private fun installHoldCopy(text: android.widget.TextView) {
-        synchronized(copyInstalledLock) {
-            if (!linkHoldInstalled.add(text)) return
-        }
-        var pending: Runnable? = null
-        var downX = 0f
-        var downY = 0f
-        text.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    downX = event.rawX
-                    downY = event.rawY
-                    val task = Runnable {
-                        pending = null
-                        showLinkCopyMenu(view as? android.widget.TextView)
-                    }
-                    pending = task
-                    view.postDelayed(task, COPY_LINK_HOLD_MS)
-                }
-                android.view.MotionEvent.ACTION_MOVE -> {
-                    val slop = android.view.ViewConfiguration.get(view.context).scaledTouchSlop
-                    if (kotlin.math.abs(event.rawX - downX) > slop || kotlin.math.abs(event.rawY - downY) > slop) {
-                        pending?.let { view.removeCallbacks(it) }
-                        pending = null
-                    }
-                }
-                android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL -> {
-                    pending?.let { view.removeCallbacks(it) }
-                    pending = null
-                }
-            }
-            false
-        }
-    }
-
-    /** 按住到时长后弹的菜单：复制整段文字。 */
-    private fun showLinkCopyMenu(text: android.widget.TextView?) {
-        if (text == null) return
-        val context = text.context
-        if (context is Activity && !isAlive(context)) return
-        val content = try {
-            text.text?.toString()?.trim()
-        } catch (_: Throwable) {
-            null
-        }
-        if (content.isNullOrEmpty()) return
-        try {
-            android.app.AlertDialog.Builder(context)
-                .setTitle("复制文字")
-                .setMessage(if (content.length > 200) content.take(200) + "…" else content)
-                .setPositiveButton("复制这段文字") { _, _ ->
-                    try {
-                        val manager = context
-                            .getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                        manager.setPrimaryClip(android.content.ClipData.newPlainText("复制文字", content))
-                        android.widget.Toast.makeText(context, "已复制", android.widget.Toast.LENGTH_SHORT).show()
-                    } catch (_: Throwable) {
-                    }
-                }
-                .setNegativeButton("取消", null)
-                .show()
-        } catch (_: Throwable) {
-        }
-    }
-
-    /** 最近的可点击祖先：正文所在的整行容器，短按要还给它。 */
-    private fun nearestClickableAncestor(view: android.view.View): android.view.View? {
-        var parent = view.parent
-        var depth = 0
-        while (parent is android.view.View && depth < 40) {
-            if (parent.isClickable) return parent
-            parent = parent.parent
-            depth++
-        }
-        return null
     }
 
     private fun onActivityResumed(activity: Activity, pkg: String) {
@@ -4175,11 +4244,22 @@ class MainHook : IXposedHookLoadPackage {
         private val copyInstalledLock = Any()
         private const val COPY_SWEEP_THROTTLE = 400L
 
-        /** 自由复制：已经挂过长按计时的链接文字（弱引用）。 */
-        private val linkHoldInstalled: MutableSet<android.widget.TextView> =
-            java.util.Collections.newSetFromMap(java.util.WeakHashMap<android.widget.TextView, Boolean>())
-        /** 链接文字的按住时长：短按照常跳转，到这个时长才弹复制菜单。 */
-        private const val COPY_LINK_HOLD_MS = 1_500L
+        /** 自由复制：每个界面的悬浮球和开关状态（弱引用，界面销毁后自动清掉）。 */
+        private val copyBalls: MutableMap<Activity, android.widget.TextView> =
+            java.util.Collections.synchronizedMap(java.util.WeakHashMap<Activity, android.widget.TextView>())
+        private val copyModes: MutableMap<Activity, Boolean> =
+            java.util.Collections.synchronizedMap(java.util.WeakHashMap<Activity, Boolean>())
+
+        /** 自由复制：被改过可选状态的文字（弱引用）及原始状态，关闭时还原。 */
+        private val copyOriginals: MutableMap<android.widget.TextView, CopyOriginal> =
+            java.util.WeakHashMap<android.widget.TextView, CopyOriginal>()
+        private val copyOriginalsLock = Any()
+
+        private const val COPY_BALL_TAG = "selfxposed_copy_ball"
+        private const val COPY_BALL_IDLE_TEXT = "⧉"
+        private const val COPY_BALL_IDLE_ALPHA = 0.45f
+        private const val COPY_BALL_IDLE_COLOR = 0x66000000
+        private const val COPY_BALL_ON_COLOR = -0x33D061BC
 
         /** 词库缓存（3 秒），避免每次界面变化都读盘。 */
         @Volatile
