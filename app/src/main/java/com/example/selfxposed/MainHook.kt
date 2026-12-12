@@ -2891,8 +2891,9 @@ class MainHook : IXposedHookLoadPackage {
         try {
             val ball = createCopyBall(activity)
             copyBalls[activity] = ball
-            copyModes[activity] = false
             decor.addView(ball, copyBallParams(activity))
+            paintCopyBall(ball, copyModeOn)
+            if (copyModeOn) applyCopyMode(activity)
             logFramework("自用模块: 自由复制球已添加（${activity.javaClass.simpleName}）")
         } catch (t: Throwable) {
             logFramework("自用模块: 自由复制球添加失败：${describe(t)}")
@@ -2910,7 +2911,7 @@ class MainHook : IXposedHookLoadPackage {
                         synchronized(copyInstalledLock) { copyInstalled.remove(activity) }
                         return
                     }
-                    if (copyModes[activity] != true) return
+                    if (!copyModeOn) return
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - lastAt < COPY_SWEEP_THROTTLE) return
                     lastAt = now
@@ -2970,14 +2971,14 @@ class MainHook : IXposedHookLoadPackage {
                 }
                 android.view.MotionEvent.ACTION_UP -> {
                     if (dragging) {
-                        snapCopyBall(view, params, copyModes[activity] == true)
+                        snapCopyBall(view, params, copyModeOn)
                     } else {
                         toggleCopyMode(activity)
                     }
                     true
                 }
                 android.view.MotionEvent.ACTION_CANCEL -> {
-                    if (dragging) snapCopyBall(view, params, copyModes[activity] == true)
+                    if (dragging) snapCopyBall(view, params, copyModeOn)
                     true
                 }
                 else -> true
@@ -2986,14 +2987,15 @@ class MainHook : IXposedHookLoadPackage {
         return ball
     }
 
-    /** 复制球的初始位置：贴右侧边缘、露出一半，纵向放在屏幕中部偏上。 */
+    /** 复制球的初始位置：沿用上一次拖动后记住的边和高度。 */
     private fun copyBallParams(context: android.content.Context): android.widget.FrameLayout.LayoutParams {
         val metrics = context.resources.displayMetrics
         val size = (44 * metrics.density).toInt()
+        val onLeft = copyBallOnLeft ?: false
         return android.widget.FrameLayout.LayoutParams(size, size).apply {
             gravity = android.view.Gravity.TOP or android.view.Gravity.START
-            topMargin = (metrics.heightPixels * 0.42f).toInt()
-            leftMargin = metrics.widthPixels - size / 2
+            topMargin = ((copyBallTopRatio ?: 0.42f) * metrics.heightPixels).toInt()
+            leftMargin = edgeMargin(onLeft, metrics.widthPixels, size, copyModeOn)
         }
     }
 
@@ -3009,6 +3011,9 @@ class MainHook : IXposedHookLoadPackage {
         val onLeft = params.leftMargin + size / 2 < width / 2
         params.leftMargin = edgeMargin(onLeft, width, size, on)
         ball.layoutParams = params
+        // 记住位置，切到别的界面时球出现在同一地方
+        copyBallOnLeft = onLeft
+        copyBallTopRatio = params.topMargin.toFloat() / height
     }
 
     /** 贴边位置：开启时整个球在屏内，关闭时只露一半在屏内。 */
@@ -3034,32 +3039,36 @@ class MainHook : IXposedHookLoadPackage {
             setSize(radiusPx * 2, radiusPx * 2)
         }
 
-    /** 点球切换：开启时把文字设成可选，关闭时全部还原。 */
+    /** 点球切换（全局）：开启时所有界面文字可复制，关闭时全部还原。 */
     private fun toggleCopyMode(activity: Activity) {
-        val on = copyModes[activity] != true
-        copyModes[activity] = on
+        copyModeOn = !copyModeOn
+        val on = copyModeOn
         if (on) {
-            applyCopyMode(activity)
+            synchronized(copyInstalledLock) {
+                copyBalls.keys.toList().forEach { applyCopyMode(it) }
+            }
         } else {
             restoreCopyTexts()
         }
-        copyBalls[activity]?.let { ball ->
-            paintCopyBall(ball, on)
-            val params = ball.layoutParams as? android.widget.FrameLayout.LayoutParams
-            val parent = ball.parent as? android.view.View
-            if (params != null && parent != null && parent.width > 0) {
-                val onLeft = params.leftMargin + params.width / 2 < parent.width / 2
-                params.leftMargin = edgeMargin(onLeft, parent.width, params.width, on)
-                ball.layoutParams = params
+        synchronized(copyInstalledLock) {
+            copyBalls.forEach { (_, ball) ->
+                paintCopyBall(ball, on)
+                val params = ball.layoutParams as? android.widget.FrameLayout.LayoutParams
+                val parent = ball.parent as? android.view.View
+                if (params != null && parent != null && parent.width > 0) {
+                    val onLeft = params.leftMargin + params.width / 2 < parent.width / 2
+                    params.leftMargin = edgeMargin(onLeft, parent.width, params.width, on)
+                    ball.layoutParams = params
+                }
             }
         }
-        logFramework("自用模块: 自由复制${if (on) "已开启" else "已关闭"}（${activity.javaClass.simpleName}）")
+        logFramework("自用模块: 自由复制${if (on) "已开启" else "已关闭"}（全局，当前 ${activity.javaClass.simpleName}）")
     }
 
     /**
-     * 复制模式：把界面上能复制的文字设成可选，并记下原始状态供关闭时还原。
+     * 复制模式：把界面上能复制的文字全部设成可选，并记下原始状态供关闭时还原。
      *
-     * 输入框、自身就是按钮的控件不碰；链接文字也处理（关闭时恢复 movementMethod）。
+     * 只排除输入框和本模块自己的视图；复制模式下以复制为主，可点控件也一并处理。
      */
     private fun applyCopyMode(activity: Activity) {
         val decor = activity.window?.decorView ?: return
@@ -3069,9 +3078,6 @@ class MainHook : IXposedHookLoadPackage {
             val text = view as? android.widget.TextView ?: return@walkViews
             if (text is android.widget.EditText) return@walkViews
             if (text.isTextSelectable) return@walkViews
-            // 自身可点击的控件（按钮、链接卡片）不碰，避免抢掉它的动作；
-            // 链接文字例外：复制模式下它就是拿来复制的。
-            if (text.isClickable && !isLinkText(text)) return@walkViews
             try {
                 synchronized(copyOriginalsLock) {
                     if (!copyOriginals.containsKey(text)) {
@@ -3127,19 +3133,6 @@ class MainHook : IXposedHookLoadPackage {
         val movement: android.text.method.MovementMethod?,
         val longClick: android.view.View.OnLongClickListener?
     )
-
-    /** 带链接的文字：靠 movementMethod 或 ClickableSpan 判断。 */
-    private fun isLinkText(text: android.widget.TextView): Boolean = try {
-        if (text.movementMethod is android.text.method.LinkMovementMethod) {
-            true
-        } else {
-            val sp = text.text
-            sp is android.text.Spanned &&
-                sp.getSpans(0, sp.length, android.text.style.ClickableSpan::class.java).isNotEmpty()
-        }
-    } catch (_: Throwable) {
-        false
-    }
 
     private fun onActivityResumed(activity: Activity, pkg: String) {
         val resolver = activity.contentResolver
@@ -4244,11 +4237,19 @@ class MainHook : IXposedHookLoadPackage {
         private val copyInstalledLock = Any()
         private const val COPY_SWEEP_THROTTLE = 400L
 
-        /** 自由复制：每个界面的悬浮球和开关状态（弱引用，界面销毁后自动清掉）。 */
+        /** 自由复制：每个界面的悬浮球（弱引用，界面销毁后自动清掉）。 */
         private val copyBalls: MutableMap<Activity, android.widget.TextView> =
             java.util.Collections.synchronizedMap(java.util.WeakHashMap<Activity, android.widget.TextView>())
-        private val copyModes: MutableMap<Activity, Boolean> =
-            java.util.Collections.synchronizedMap(java.util.WeakHashMap<Activity, Boolean>())
+
+        /** 复制模式全局开关：一个进程（应用）共用一个，切界面不重置。 */
+        @Volatile
+        private var copyModeOn = false
+
+        /** 悬浮球上次吸附的边与纵向比例：切界面时球出现在同一位置。 */
+        @Volatile
+        private var copyBallOnLeft: Boolean? = null
+        @Volatile
+        private var copyBallTopRatio: Float? = null
 
         /** 自由复制：被改过可选状态的文字（弱引用）及原始状态，关闭时还原。 */
         private val copyOriginals: MutableMap<android.widget.TextView, CopyOriginal> =
