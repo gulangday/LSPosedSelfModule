@@ -3048,7 +3048,8 @@ class MainHook : IXposedHookLoadPackage {
                 copyBalls.keys.toList().forEach { applyCopyMode(it) }
             }
         } else {
-            restoreCopyTexts()
+            val restored = restoreCopyTexts()
+            logFramework("自用模块: 可复制文字已还原 $restored 个")
         }
         synchronized(copyInstalledLock) {
             copyBalls.forEach { (_, ball) ->
@@ -3081,7 +3082,15 @@ class MainHook : IXposedHookLoadPackage {
             try {
                 synchronized(copyOriginalsLock) {
                     if (!copyOriginals.containsKey(text)) {
-                        copyOriginals[text] = CopyOriginal(text.movementMethod, longClickListenerOf(text))
+                        copyOriginals[text] = CopyOriginal(
+                            text.text ?: "",
+                            text.movementMethod,
+                            longClickListenerOf(text),
+                            text.isClickable,
+                            text.isLongClickable,
+                            text.isFocusable,
+                            text.isFocusableInTouchMode
+                        )
                     }
                 }
                 text.setTextIsSelectable(true)
@@ -3096,8 +3105,8 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    /** 关闭复制模式：把改过的文字按原状态还原（可选状态、长按、链接跳转）。 */
-    private fun restoreCopyTexts() {
+    /** 关闭复制模式：把改过的文字按原状态还原（可选状态、点击、长按、文本与链接）。 */
+    private fun restoreCopyTexts(): Int {
         val pending = synchronized(copyOriginalsLock) {
             val snapshot = copyOriginals.entries.map { it.key to it.value }
             copyOriginals.clear()
@@ -3106,14 +3115,25 @@ class MainHook : IXposedHookLoadPackage {
         pending.forEach { (text, original) ->
             try {
                 text.setTextIsSelectable(false)
+                // setTextIsSelectable 会把缓冲改成 NORMAL（链接 span 会丢），先恢复原文和缓冲类型
+                text.setText(
+                    original.text,
+                    if (original.text is android.text.Spanned) {
+                        android.widget.TextView.BufferType.SPANNABLE
+                    } else {
+                        android.widget.TextView.BufferType.NORMAL
+                    }
+                )
                 text.movementMethod = original.movement
+                text.isClickable = original.clickable
+                text.isLongClickable = original.longClickable
+                text.isFocusable = original.focusable
+                text.isFocusableInTouchMode = original.focusableInTouchMode
                 if (original.longClick != null) text.setOnLongClickListener(original.longClick)
             } catch (_: Throwable) {
             }
         }
-        if (pending.isNotEmpty()) {
-            logFramework("自用模块: 可复制文字已还原 ${pending.size} 个")
-        }
+        return pending.size
     }
 
     /** 读取控件原本的长按监听（没有就返回 null），关闭复制模式时恢复。 */
@@ -3130,8 +3150,13 @@ class MainHook : IXposedHookLoadPackage {
 
     /** 被改过可选状态的文字及其原始信息。 */
     private class CopyOriginal(
+        val text: CharSequence,
         val movement: android.text.method.MovementMethod?,
-        val longClick: android.view.View.OnLongClickListener?
+        val longClick: android.view.View.OnLongClickListener?,
+        val clickable: Boolean,
+        val longClickable: Boolean,
+        val focusable: Boolean,
+        val focusableInTouchMode: Boolean
     )
 
     private fun onActivityResumed(activity: Activity, pkg: String) {
